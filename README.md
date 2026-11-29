@@ -1,3 +1,5 @@
+![Rootless Dictation: speak, release, it's in the chat. No root, offline, Decky plugin.](assets/banner.png)
+
 # Rootless Dictation
 
 Hold a button combo on your Steam Deck, speak, release: your words are typed into the game's chat.
