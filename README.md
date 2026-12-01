@@ -6,13 +6,13 @@ Hold a button combo on your Steam Deck, speak, release: your words are typed int
 
 - **No root.** `plugin.json` has `"flags": []`, so Decky runs the plugin as your normal user. It never uses sudo and never changes device permissions.
 - **Offline speech recognition** with whisper.cpp. Your voice never leaves the Deck. Each recording is kept only in memory and deleted right after it is turned into text, and the log never contains what you said.
-- **No downloads, no self-updater, no telemetry.** Everything, including the speech models, is inside the ZIP (about 140 MB). The plugin never uses the internet.
+- **No self-updater, no telemetry.** The plugin never uses the internet. The GitHub ZIP contains everything, including the speech models (about 140 MB). Once the plugin is in the Decky store: there, Decky's installer downloads the speech model once during install, from whisper.cpp's Hugging Face page, and checks its SHA-256.
 - **Optional: your own speech model.** Bigger or smaller whisper.cpp models work too, if you put the file on your Deck yourself. See [Use your own speech model](#use-your-own-speech-model-optional).
 - English and Español. Small and readable on purpose.
 
 Made for World of Warcraft's chat. It is tested with WoW retail and WoW Forever on a Steam Deck OLED.
 
-Independent project, MIT licensed. Not affiliated with or endorsed by Decktation, Valve, Blizzard or the Decky Loader team. See `THIRD_PARTY_NOTICES.md`.
+Independent project, MIT licensed. Not affiliated with or endorsed by Decktation, Valve, Blizzard or the Decky Loader team. See [`THIRD_PARTY_NOTICES.md`](defaults/THIRD_PARTY_NOTICES.md).
 
 ## Install
 
@@ -101,25 +101,26 @@ A file doesn't show up in the list? It has to be directly in one of the two fold
 
 ## Status
 
-Version 0.5.0. It is tested only with World of Warcraft (retail and WoW Forever) on one Steam Deck OLED. Other games may work if Enter opens their chat and Ctrl+V pastes into it, but they are untested. Custom speech models (new in 0.5.0) are tested on the same Deck with `ggml-small.bin` (slower than the bundled model, but more accurate) and `ggml-base.en.bin`.
+Version 0.6.0. It is tested only with World of Warcraft (retail and WoW Forever) on one Steam Deck OLED. Other games may work if Enter opens their chat and Ctrl+V pastes into it, but they are untested. Custom speech models (new in 0.5.0) are tested on the same Deck with `ggml-small.bin` (slower than the bundled model, but more accurate) and `ggml-base.en.bin`.
 
 ## Building
 
-On Linux (tested on Ubuntu under WSL2), as a normal user:
+On Linux (tested on Ubuntu 24.04 under WSL2), as a normal user:
 
 ```
 # 1. The panel
 corepack pnpm@9.15.9 install --frozen-lockfile --ignore-scripts
 corepack pnpm@9.15.9 run build
 
-# 2. The speech engine, from whisper.cpp at the pinned commit (needs cmake and a C++ compiler)
+# 2. The speech engine, from whisper.cpp at the pinned commit (needs cmake, a C++ compiler
+#    and the static C library: libc6-dev on Ubuntu). It also copies the voice detection model.
 git clone https://github.com/ggml-org/whisper.cpp stt/src/whisper.cpp
 git -C stt/src/whisper.cpp checkout f24588a272ae8e23280d9c220536437164e6ed28
 bash stt/build_whisper.sh
 
 # The speech model (148 MB), the same file whisper.cpp's models/download-ggml-model.sh fetches
 mkdir -p stt/models
-curl -L -o stt/models/ggml-base.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+curl -L -o stt/models/ggml-base.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.bin
 echo "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe  stt/models/ggml-base.bin" | sha256sum -c
 
 # 3. Tests (standard library only; real models in stt/models are used if present)
@@ -127,9 +128,15 @@ python3 -I -m unittest discover -s tests -v
 
 # 4. The ZIP for Decky's "Install Plugin from ZIP File" (--release: the public build;
 #    without it you get a test build with a "Detailed log" switch that logs what you say)
-python3 -I build_zip.py --release
+python3 -I tools/build_zip.py --release
 ```
 
-`build_zip.py` stops if `whisper-cli`, the speech model or the voice detection model (taken from the whisper.cpp source tree) doesn't match its pinned SHA-256. The two models always match. Your own `whisper-cli` build will probably not match byte for byte, because compilers differ. If you trust your build, put its SHA-256 in `build_zip.py`, `main.py` and `engine/ptt_pipeline.py` (all three check it).
+`tools/build_zip.py` stops if `whisper-cli`, the speech model or the voice detection model doesn't match its pinned SHA-256. The two models always match. Your own `whisper-cli` build will probably not match byte for byte, because compilers differ. If you trust your build, put its SHA-256 in `tools/build_zip.py`, `main.py` and `defaults/engine/ptt_pipeline.py` (all three check it).
+
+**The Decky store build** uses the same repository, packaged by the Decky CLI:
+
+- Everything the plugin needs on the Deck is in `defaults/`, which the build puts at the top of the plugin folder.
+- `backend/` builds `whisper-cli` in a container (Ubuntu 24.04), from the same source with `stt/build_whisper.sh`. It writes the program's SHA-256 next to it (`bin/whisper-cli.sha256`), and the plugin checks against that instead of the pinned value. The GitHub ZIP has this file too, with the pinned value: Decky installs an update over the old plugin folder without deleting it, so the file must always be replaced.
+- The speech model is too big for a GitHub repository. Decky's installer downloads it instead (`remote_binary` in `package.json`): a fixed revision, checked against the same SHA-256. `tools/build_zip.py` leaves that entry out of the GitHub ZIP, which already contains the model.
 
 Never build as root. The template's `.vscode/` helper scripts use sudo and are not part of this project.

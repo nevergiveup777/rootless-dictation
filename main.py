@@ -32,9 +32,15 @@ DECKY_HOME = os.environ.get("DECKY_HOME")
 SETTINGS_FILE = os.path.join(SETTINGS_DIR, "settings.json")
 ENGINE = os.path.join(PLUGIN_DIR, "engine", "ptt_pipeline.py")
 WHISPER = os.path.join(PLUGIN_DIR, "bin", "whisper-cli")
-VAD_MODEL = os.path.join(PLUGIN_DIR, "models", "ggml-silero-v6.2.0.bin")  # voice detection, shipped in the ZIP
-# The speech model ships in the ZIP too (no download code at all); it must match its pinned SHA-256.
-MODEL_CANDIDATES = [os.path.join(PLUGIN_DIR, "models", "ggml-base.bin")]
+# whisper-cli's SHA-256, written next to it by the build that made it (stt/build_whisper.sh). Only
+# the Decky store ZIP has this file: the store builds whisper-cli itself (backend/), so its hash
+# can't be pinned here. Without the file (the GitHub ZIP), the pinned value below is used.
+WHISPER_SHA256_FILE = WHISPER + ".sha256"
+VAD_MODEL = os.path.join(PLUGIN_DIR, "bin", "ggml-silero-v6.2.0.bin")  # voice detection, in both ZIPs
+# The speech model is in the GitHub ZIP. From the Decky store, Decky's installer downloads it once
+# (package.json "remote_binary", SHA-256 checked); this plugin has no download code at all.
+# Either way it must match its pinned SHA-256.
+MODEL_CANDIDATES = [os.path.join(PLUGIN_DIR, "bin", "ggml-base.bin")]
 BUNDLED_LABEL = "Whisper base, multilingual, 141 MB, checksum verified"
 # Optional custom speech models: whisper.cpp model files the user puts in one of these
 # folders themselves (nothing is downloaded). They can't be pinned, so their structure is
@@ -44,7 +50,7 @@ DOWNLOADS_DIR = os.path.join(HOME, "Downloads")
 MODEL_FOLDERS = (MODELS_DIR, DOWNLOADS_DIR)
 MODEL_FILE_ENDINGS = (".bin", ".gguf")  # only to choose which files to look at; the contents decide
 PINNED_SHA256 = {
-    "whisper-cli": "36d865e9bc737838df027a3dc30760d3d6f6bf5dab220a214407e75d905d60bd",
+    "whisper-cli": "6c103454282e88030f1dea81a071d5813fd7479790b9eaefce554f8db92d2f40",
     "ggml-base.bin": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
     "ggml-silero-v6.2.0.bin": "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
 }
@@ -172,6 +178,19 @@ def sha256(path):
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def whisper_sha256():
+    """(expected SHA-256 of whisper-cli, where it comes from): the build's whisper-cli.sha256 if
+    there is one, otherwise the pinned value. A file that can't be read correctly counts as missing."""
+    try:
+        with open(WHISPER_SHA256_FILE, encoding="ascii") as f:
+            value = f.read(200).split()[0]
+        if re.fullmatch(r"[0-9a-f]{64}", value):
+            return value, "the SHA-256 its build recorded"
+    except (OSError, ValueError, IndexError):
+        pass
+    return PINNED_SHA256["whisper-cli"], "its pinned SHA-256"
 
 
 def remove_own_logs():
@@ -770,13 +789,14 @@ class Plugin:
         st = proc_status()
         add("Runs without root", os.geteuid() != 0,
             f"uid {os.getuid()}, groups {st.get('Groups') or 'none'}, CapEff {st.get('CapEff', '?')}")
-        ok = os.path.isfile(WHISPER) and sha256(WHISPER) == PINNED_SHA256["whisper-cli"]
+        expected, source = whisper_sha256()
+        ok = os.path.isfile(WHISPER) and sha256(WHISPER) == expected
         add("Speech engine", ok and os.access(WHISPER, os.X_OK),
-            "whisper-cli matches its pinned SHA-256" if ok else f"missing or changed: {WHISPER}")
+            f"whisper-cli matches {source}" if ok else f"missing or changed: {WHISPER}")
         model = find_model()
         ok = model is not None and sha256(model) == PINNED_SHA256["ggml-base.bin"]
         add("Bundled speech model", ok, f"{model} matches its pinned SHA-256" if ok
-            else ("not found (it should be in the plugin's models folder; reinstall the plugin)" if model is None
+            else ("not found (it should be in the plugin's bin folder; reinstall the plugin)" if model is None
                   else f"{model} does not match its pinned SHA-256"))
         if self.settings["model"] == "custom":
             m = describe_model(self.settings["custom_model"])

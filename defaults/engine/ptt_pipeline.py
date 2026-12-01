@@ -24,7 +24,8 @@ Safety:
   whisper-cli, xtest_type.py) can gain privileges through setuid or
   file-capability binaries.
 - Runs whisper-cli and the bundled models (speech, voice detection) only if
-  their SHA-256 matches the pinned values. A speech model the user chose
+  their SHA-256 matches the pinned values (whisper-cli from the Decky store:
+  the value its build recorded in whisper-cli.sha256). A speech model the user chose
   (--custom-model) can't be pinned: model_check.py checks its structure first,
   and it is only read, never changed, copied or deleted.
 - Reads the controller passively (O_RDONLY via hid_ptt_probe.py). Never writes
@@ -64,7 +65,7 @@ import hid_ptt_probe as hid  # noqa: E402  (same folder, reviewed, read-only con
 import model_check  # noqa: E402  (same folder: is a file a whisper.cpp speech model?)
 
 PINNED_SHA256 = {
-    "whisper-cli": "36d865e9bc737838df027a3dc30760d3d6f6bf5dab220a214407e75d905d60bd",
+    "whisper-cli": "6c103454282e88030f1dea81a071d5813fd7479790b9eaefce554f8db92d2f40",
     "ggml-base.bin": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
     "ggml-silero-v6.2.0.bin": "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
 }
@@ -152,6 +153,21 @@ def sha256(path):
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def expected_sha256(path, name):
+    """The SHA-256 a bundled file must have. For whisper-cli, the build's <path>.sha256 if there is
+    one: the Decky store builds whisper-cli itself (backend/), so its hash can't be pinned here.
+    Without that file (the GitHub ZIP), and for the models, the pinned value."""
+    if name == "whisper-cli":
+        try:
+            with open(path + ".sha256", encoding="ascii") as f:
+                value = f.read(200).split()[0]
+            if re.fullmatch(r"[0-9a-f]{64}", value):
+                return value
+        except (OSError, ValueError, IndexError):
+            pass
+    return PINNED_SHA256[name]
 
 
 def speech_level(path):
@@ -470,9 +486,9 @@ class Pipeline:
             if not os.path.isfile(path):
                 return self.fail(f"{name} not found at {path}")
             digest = sha256(path)
-            if digest != PINNED_SHA256[name]:
-                return self.fail(f"{name} does not match its pinned SHA-256 ({digest[:12]}...); not running it")
-            log(f"OK: {name} sha256 matches the pinned value")
+            if digest != expected_sha256(path, name):
+                return self.fail(f"{name} does not match its expected SHA-256 ({digest[:12]}...); not running it")
+            log(f"OK: {name} sha256 matches the expected value")
         if not os.access(self.whisper, os.X_OK):
             return self.fail(f"{self.whisper} is not executable")
         if self.custom:

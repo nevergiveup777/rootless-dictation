@@ -78,7 +78,7 @@ class EngineTest(unittest.TestCase):
         p = self.pipeline(model=self.model("ggml-base.bin"))
         ok, lines, events = self.run_quiet(p.preflight)
         self.assertFalse(ok)
-        self.assertIn("ggml-base.bin does not match its pinned SHA-256", events[-1]["message"])
+        self.assertIn("ggml-base.bin does not match its expected SHA-256", events[-1]["message"])
 
     def test_bundled_model_with_the_right_checksum_passes(self):
         path = self.model("ggml-base.bin")
@@ -89,6 +89,19 @@ class EngineTest(unittest.TestCase):
 
     def test_whisper_cli_is_still_pinned_with_a_custom_model(self):
         self.pins["whisper-cli"] = "0" * 64
+        ok, _, events = self.run_quiet(self.pipeline(custom=self.model("my model.bin")).preflight)
+        self.assertFalse(ok)
+        self.assertIn("whisper-cli does not match", events[-1]["message"])
+
+    def test_whisper_cli_hash_recorded_by_its_build(self):
+        # The Decky store builds whisper-cli itself and writes whisper-cli.sha256 next to it.
+        self.pins["whisper-cli"] = "0" * 64
+        with open(self.whisper + ".sha256", "w") as f:
+            f.write(f"{sha(self.whisper)}  whisper-cli\n")
+        ok, _, _ = self.run_quiet(self.pipeline(custom=self.model("my model.bin")).preflight)
+        self.assertTrue(ok)
+        with open(self.whisper + ".sha256", "w") as f:
+            f.write("1" * 64 + "  whisper-cli\n")
         ok, _, events = self.run_quiet(self.pipeline(custom=self.model("my model.bin")).preflight)
         self.assertFalse(ok)
         self.assertIn("whisper-cli does not match", events[-1]["message"])

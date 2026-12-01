@@ -11,7 +11,7 @@ import tempfile
 import wave
 
 PLUGIN = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ENGINE_DIR = os.path.join(PLUGIN, "engine")
+ENGINE_DIR = os.path.join(PLUGIN, "defaults", "engine")
 
 
 def write_fake_model(path, n_vocab=51865, layers=6, state=512, ftype=1, cut=0, extra=b""):
@@ -64,7 +64,7 @@ def write_loud_wav(path, seconds=1.0):
 
 
 class TempDirs:
-    """A temporary home, settings and data folder, all with spaces in their names."""
+    """A temporary home, settings, data and plugin folder, all with spaces in their names."""
 
     def __init__(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="rootless dictation test ")
@@ -74,8 +74,11 @@ class TempDirs:
         self.settings = os.path.join(root, "settings dir")
         self.data = os.path.join(root, "data dir")
         self.downloads = os.path.join(self.home, "Downloads")
-        for d in (self.home, self.settings, self.data, self.downloads):
+        # The plugin folder as installed on the Deck: defaults/engine is at the top there.
+        self.plugin = os.path.join(root, "plugin dir")
+        for d in (self.home, self.settings, self.data, self.downloads, self.plugin):
             os.makedirs(d)
+        os.symlink(ENGINE_DIR, os.path.join(self.plugin, "engine"))
 
     def cleanup(self):
         for dirpath, dirnames, filenames in os.walk(self.root):
@@ -113,6 +116,7 @@ def load_main(dirs):
     for k in ("DECKY_PLUGIN_DIR", "DECKY_PLUGIN_LOG_DIR", "DECKY_HOME"):
         os.environ.pop(k, None)
     return load_module(os.path.join(PLUGIN, "main.py"), {
+        "DECKY_PLUGIN_DIR": dirs.plugin,
         "DECKY_USER_HOME": dirs.home,
         "DECKY_PLUGIN_SETTINGS_DIR": dirs.settings,
         "DECKY_PLUGIN_RUNTIME_DIR": dirs.data,

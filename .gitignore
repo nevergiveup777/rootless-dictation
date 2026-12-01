@@ -10,3 +10,4 @@ stt/out
 *.log
 *.Zone.Identifier
 stt/models
+backend/out/
