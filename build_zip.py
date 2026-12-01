@@ -14,6 +14,8 @@ Standard library only. Refuses to run as root. Before packaging it checks that:
   setuid, udev or Decky's local server;
 - whisper-cli matches its pinned SHA-256 and is not setuid/setgid;
 - the voice detection and speech models match their pinned SHA-256.
+(A custom speech model the user chooses on the Deck is never in the ZIP: the plugin
+only reads it from the user's own folders, engine/model_check.py.)
 Writes out/RootlessDictation-<version>.zip (release) or -<version>-test.zip, and its .sha256. The
 build channel goes into the ZIP as build.json; it is not a file in the repo.
 """
@@ -39,6 +41,7 @@ MODEL_SHA256 = "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe
 
 FILES = ["plugin.json", "package.json", "main.py", "dist/index.js", "LICENSE", "THIRD_PARTY_NOTICES.md",
          "README.md", "engine/ptt_pipeline.py", "engine/hid_ptt_probe.py", "engine/xtest_type.py", "engine/overlay.py",
+         "engine/model_check.py",
          "licenses/whisper.cpp-MIT.txt", "licenses/silero-vad-MIT.txt", "licenses/openai-whisper-MIT.txt", "licenses/decky-api-LGPL-2.1.txt",
          "licenses/decky-plugin-template-BSD-3-Clause.txt"]
 PY_FILES = [f for f in FILES if f.endswith(".py")]

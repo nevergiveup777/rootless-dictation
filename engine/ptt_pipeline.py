@@ -13,6 +13,7 @@ normal user:
 
     /usr/bin/python3 -I ptt_pipeline.py --whisper BIN --model MODEL --lang en --mute --indicator
     /usr/bin/python3 -I ptt_pipeline.py --whisper BIN --model MODEL --from-wav x.wav --dry-run
+    /usr/bin/python3 -I ptt_pipeline.py --whisper BIN --custom-model "MY MODEL.bin" --lang en ...
     /usr/bin/python3 -I ptt_pipeline.py --capture 10     # report the next buttons held, then exit
 
 Output: human-readable log lines, plus one machine-readable line per state
@@ -22,8 +23,10 @@ Safety:
 - Refuses root. Sets NoNewPrivs first, so nothing it starts (pw-record,
   whisper-cli, xtest_type.py) can gain privileges through setuid or
   file-capability binaries.
-- Runs whisper-cli and the models (speech, voice detection) only if their
-  SHA-256 matches the pinned values.
+- Runs whisper-cli and the bundled models (speech, voice detection) only if
+  their SHA-256 matches the pinned values. A speech model the user chose
+  (--custom-model) can't be pinned: model_check.py checks its structure first,
+  and it is only read, never changed, copied or deleted.
 - Reads the controller passively (O_RDONLY via hid_ptt_probe.py). Never writes
   to it or grabs it.
 - Injects only while a game is in front, not Steam's own menus (or only the
@@ -58,6 +61,7 @@ import wave
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # -I leaves the script's own directory off sys.path
 import hid_ptt_probe as hid  # noqa: E402  (same folder, reviewed, read-only controller access)
+import model_check  # noqa: E402  (same folder: is a file a whisper.cpp speech model?)
 
 PINNED_SHA256 = {
     "whisper-cli": "36d865e9bc737838df027a3dc30760d3d6f6bf5dab220a214407e75d905d60bd",
@@ -90,6 +94,10 @@ HINTS = {"en": "Yell guild raid reply party officer say instance whisper",
 # short pauses, keep the audio the engine hears close to the full recording.
 VAD_ARGS = ["-vp", "1000", "-vsd", "2000"]
 VAD_FOUND = re.compile(r"whisper_vad: detected (\d+) speech segments")
+# whisper-cli's message when it can't open or load the model (examples/cli/cli.cpp).
+LOAD_FAILED = re.compile(r"failed to initialize whisper context")
+CHOOSE_AGAIN = "Choose another model, or switch back to the bundled model."
+STT_TIMEOUT, CUSTOM_STT_TIMEOUT = 90, 240  # seconds; larger custom models are slower
 # A transcript that is only one of these is the engine's output for noise, not speech.
 NOISE_WORDS = {"the", "you"}
 WHISPER_CMD = "/w"                # needs a player name: "whisper Name message"
@@ -418,7 +426,10 @@ class Pipeline:
     def __init__(self, args):
         self.a = args
         self.whisper = args.whisper
-        self.model = args.model
+        self.custom = bool(getattr(args, "custom_model", None))
+        self.model = args.custom_model if self.custom else args.model
+        self.model_label = "bundled base"
+        self.fatal = ""  # set when no further dictation can work (custom model gone or unloadable)
         self.vad_model = getattr(args, "vad_model", None)
         self.runtime = f"/run/user/{os.getuid()}"
         self.env = {"PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "LANG": "C.UTF-8",
@@ -443,8 +454,16 @@ class Pipeline:
         emit("error", message=message)
         return False
 
+    def stop_with(self, message):
+        """Report an error that every further dictation would hit too; run_live then ends."""
+        self.fatal = message
+        self.cue("fail")
+        return self.fail(message)
+
     def preflight(self):
-        files = [(self.whisper, "whisper-cli"), (self.model, "ggml-base.bin")]
+        files = [(self.whisper, "whisper-cli")]
+        if not self.custom:
+            files.append((self.model, "ggml-base.bin"))
         if self.vad_model:
             files.append((self.vad_model, "ggml-silero-v6.2.0.bin"))
         for path, name in files:
@@ -456,6 +475,16 @@ class Pipeline:
             log(f"OK: {name} sha256 matches the pinned value")
         if not os.access(self.whisper, os.X_OK):
             return self.fail(f"{self.whisper} is not executable")
+        if self.custom:
+            try:
+                info = model_check.inspect(self.model)
+            except model_check.ModelError as e:
+                return self.fail(f"Custom speech model {os.path.basename(self.model)}: {e}. {CHOOSE_AGAIN}")
+            if info["english_only"] and self.a.lang != "en":
+                return self.fail(f"The custom speech model {os.path.basename(self.model)} understands only "
+                                 "English. Set the language to English, or choose a multilingual model.")
+            self.model_label = f"custom {info['label']}"
+            log(f"OK: custom speech model {self.model} ({info['label']}); structure checked, not pinned")
         st = os.stat(self.runtime) if os.path.isdir(self.runtime) else None
         if st is None or st.st_uid != os.getuid():
             return self.fail(f"{self.runtime} is missing or not owned by this user")
@@ -556,21 +585,32 @@ class Pipeline:
             self.skip("No speech heard (too quiet)")
             return
         emit("transcribing")
+        if self.custom and not os.path.isfile(self.model):
+            self.stop_with(f"The custom speech model is gone: {self.model}. {CHOOSE_AGAIN}")
+            return
         cmd = [self.whisper, "-m", self.model, "-f", wav, "-l", self.a.lang, "-t", str(self.a.threads), "-nt"]
         if self.vad_model:
             cmd += ["--vad", "-vm", self.vad_model] + VAD_ARGS
         if self.a.lang in HINTS:
             cmd += ["--prompt", HINTS[self.a.lang]]
         try:
-            res = subprocess.run(cmd, env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=90)
+            res = subprocess.run(cmd, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+                                 timeout=CUSTOM_STT_TIMEOUT if self.custom else STT_TIMEOUT)
         except subprocess.TimeoutExpired:
             log("ERROR: whisper-cli timed out")
-            self.skip("Speech-to-text timed out")
+            self.skip("Speech-to-text timed out" + ("; this model may be too large for the Deck" if self.custom else ""))
             return
         t_stt = time.monotonic() - t
         if res.returncode != 0:
-            log(f"ERROR: whisper-cli exit {res.returncode}: {res.stderr.decode('utf-8', 'replace')[-400:]}")
-            self.skip(f"Speech-to-text failed (exit {res.returncode})")
+            err = res.stderr.decode("utf-8", "replace")
+            log(f"ERROR: whisper-cli exit {res.returncode}: {err[-400:]}")
+            if self.custom and LOAD_FAILED.search(err):
+                self.stop_with(f"whisper.cpp could not load the custom speech model {os.path.basename(self.model)}; "
+                               f"it may be damaged or made for a different whisper.cpp version. {CHOOSE_AGAIN}")
+            elif self.custom and res.returncode == -signal.SIGKILL:
+                self.skip("Speech-to-text was stopped, probably for lack of memory: try a smaller model")
+            else:
+                self.skip(f"Speech-to-text failed (exit {res.returncode})")
             return
         err = res.stderr.decode("utf-8", "replace")
         detected = re.search(r"auto-detected language: (\w+) \(p = ([0-9.]+)\)", err)
@@ -641,6 +681,7 @@ class Pipeline:
         if self.indicator is not None:
             self.indicator.start()
         log(f"READY{'' if unlimited else f' for {self.a.seconds:.0f} s'}: hold {'+'.join(combo)}, speak, release. "
+            f"Speech model {self.model_label}. "
             f"Language {self.a.lang}{' with word hint' if self.a.lang in HINTS else ''}, "
             f"voice detection {'ON' if self.vad_model else 'off'}, "
             f"{'leave unsent' if not self.a.send else 'auto-send ON, then Esc' if self.a.close_chat else 'auto-send ON'}, "
@@ -695,6 +736,8 @@ class Pipeline:
                         finally:
                             self.discard()
                     self.discard()  # also when too short or empty
+                    if self.fatal:
+                        break
                     drain(fd)      # drop presses queued while busy; only fresh input counts
                     armed = False  # and require a full release before the next recording
                     emit("ready", combo="+".join(combo))
@@ -703,7 +746,7 @@ class Pipeline:
             self.discard()
             os.close(fd)
         log(f"session over: {count} recording(s)")
-        return 0
+        return 3 if self.fatal else 0
 
 
 def capture(seconds):
@@ -771,7 +814,9 @@ def capture(seconds):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--whisper", help="path to whisper-cli (SHA-256 pinned)")
-    ap.add_argument("--model", help="path to ggml-base.bin (SHA-256 pinned)")
+    ap.add_argument("--model", help="path to the bundled ggml-base.bin (SHA-256 pinned)")
+    ap.add_argument("--custom-model", help="instead of --model: a whisper.cpp speech model the user chose "
+                    "(structure checked, not pinned; only read)")
     ap.add_argument("--vad-model", help="path to ggml-silero-v6.2.0.bin (SHA-256 pinned): voice detection")
     ap.add_argument("--capture", type=float, metavar="SECONDS",
                     help="report the next buttons held (to choose push-to-talk buttons), then exit")
@@ -794,8 +839,8 @@ def main():
 
     if os.geteuid() == 0:
         sys.exit("Refusing to run as root. Run this as the normal deck user.")
-    if args.capture is None and not (args.whisper and args.model):
-        sys.exit("--whisper and --model are required (except with --capture)")
+    if args.capture is None and not (args.whisper and bool(args.model) != bool(args.custom_model)):
+        sys.exit("--whisper and one of --model or --custom-model are required (except with --capture)")
     args.combo_list = [b.strip() for b in args.combo.split("+") if b.strip()]
     bad = [b for b in args.combo_list if b not in hid.BUTTON_BITS]
     if bad or not (args.expect_app == "game" or args.expect_app.isdigit()):

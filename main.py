@@ -8,6 +8,7 @@ plugin. Python standard library only; nothing here needs or asks for root.
 import asyncio
 import collections
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -34,6 +35,14 @@ WHISPER = os.path.join(PLUGIN_DIR, "bin", "whisper-cli")
 VAD_MODEL = os.path.join(PLUGIN_DIR, "models", "ggml-silero-v6.2.0.bin")  # voice detection, shipped in the ZIP
 # The speech model ships in the ZIP too (no download code at all); it must match its pinned SHA-256.
 MODEL_CANDIDATES = [os.path.join(PLUGIN_DIR, "models", "ggml-base.bin")]
+BUNDLED_LABEL = "Whisper base, multilingual, 141 MB, checksum verified"
+# Optional custom speech models: whisper.cpp model files the user puts in one of these
+# folders themselves (nothing is downloaded). They can't be pinned, so their structure is
+# checked (engine/model_check.py). They are only read: never copied, changed or deleted.
+MODELS_DIR = os.path.join(RUNTIME_DIR, "models")
+DOWNLOADS_DIR = os.path.join(HOME, "Downloads")
+MODEL_FOLDERS = (MODELS_DIR, DOWNLOADS_DIR)
+MODEL_FILE_ENDINGS = (".bin", ".gguf")  # only to choose which files to look at; the contents decide
 PINNED_SHA256 = {
     "whisper-cli": "36d865e9bc737838df027a3dc30760d3d6f6bf5dab220a214407e75d905d60bd",
     "ggml-base.bin": "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe",
@@ -49,7 +58,9 @@ MUTE_MARKER = os.path.join(RUNTIME_DIR, "muted-output")
 SINK_NAME = re.compile(r"^[A-Za-z0-9_.:@-]{1,200}$")
 LANGS = ("en", "es", "auto")
 DEFAULTS = {"enabled": False, "lang": "en", "send": False, "close_chat": False, "mute": True, "indicator": True,
-            "combo": ["R1", "R2"]}
+            "combo": ["R1", "R2"], "model": "bundled", "custom_model": ""}
+# While the engine is in one of these, a settings change waits until the dictation is done.
+BUSY = ("recording", "transcribing", "typing")
 BOOL_SETTINGS = ("send", "close_chat", "mute", "indicator")
 # Button names the engine understands (engine/hid_ptt_probe.py BUTTON_BITS).
 BUTTON_NAMES = ("View", "Menu", "L3", "R3", "D-pad Up", "D-pad Right", "D-pad Left", "D-pad Down",
@@ -61,6 +72,18 @@ OVERLAY = os.path.join(PLUGIN_DIR, "engine", "overlay.py")
 LOG_LINES = 200
 # Lines always worth keeping in the log file, even with the detailed log off.
 IMPORTANT = ("blocker", "error", "starting engine", "engine exited", "could not", "stopped unexpectedly", "not found")
+
+
+def _load_model_check():
+    """engine/model_check.py, shared with the engine (loaded by path: Decky's import path is not ours)."""
+    spec = importlib.util.spec_from_file_location("rootless_model_check",
+                                                  os.path.join(PLUGIN_DIR, "engine", "model_check.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+model_check = _load_model_check()
 
 
 def build_channel():
@@ -101,6 +124,12 @@ def load_settings():
     for key in ("enabled", "detailed_log") + BOOL_SETTINGS:
         if isinstance(data.get(key), bool):
             out[key] = data[key]
+    # Settings from before 0.5.0 have no model keys: they keep the bundled model.
+    path = data.get("custom_model")
+    if isinstance(path, str) and os.path.isabs(path) and "\0" not in path and len(path) <= 4096:
+        out["custom_model"] = path
+    if data.get("model") == "custom" and out["custom_model"]:
+        out["model"] = "custom"
     if RELEASE:
         out["detailed_log"] = False
     return out
@@ -233,6 +262,53 @@ def find_model():
     return next((p for p in MODEL_CANDIDATES if os.path.isfile(p)), None)
 
 
+def describe_model(path):
+    """What the panel shows about a custom speech model: label, or error saying why it can't be used."""
+    out = {"choice": "custom", "path": path, "file": os.path.basename(path), "label": "", "error": "",
+           "english_only": False, "big": False}
+    try:
+        info = model_check.inspect(path)
+    except model_check.ModelError as e:
+        return dict(out, error=str(e))
+    return dict(out, label=info["label"], english_only=info["english_only"], big=info["big"])
+
+
+def bundled_model_status():
+    return {"choice": "bundled", "path": "", "file": "ggml-base.bin", "label": BUNDLED_LABEL, "error": "",
+            "english_only": False, "big": False}
+
+
+def in_model_folder(path):
+    """True if `path` is an entry directly inside one of MODEL_FOLDERS (the entry may be a link)."""
+    folder = os.path.realpath(os.path.dirname(path))
+    return any(folder == os.path.realpath(f) for f in MODEL_FOLDERS)
+
+
+def find_custom_models():
+    """Speech model files directly inside MODEL_FOLDERS (not subfolders), checked by their contents."""
+    try:
+        os.makedirs(MODELS_DIR, mode=0o755, exist_ok=True)  # so the user can find where to put models
+    except OSError:
+        pass
+    usable, other = [], []
+    for folder in MODEL_FOLDERS:
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.name.lower().endswith(MODEL_FILE_ENDINGS):
+                continue
+            try:
+                if not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            d = describe_model(entry.path)
+            (other if d["error"] else usable).append(dict(d, folder=folder))
+    return {"folders": list(MODEL_FOLDERS), "models": usable[:50], "other": other[:10]}
+
+
 def deck_hidraw_nodes():
     found = []
     try:
@@ -278,6 +354,9 @@ class Plugin:
         self.capture_task = None
         self.capture_proc = None
         self.unloading = False
+        self.restart_pending = False  # settings changed during a dictation: restart at the next "ready"
+        self.restart_task = None
+        self.model_cache = (None, None)  # (path, size, times) -> describe_model() result
 
     # --- Decky lifecycle ----------------------------------------------------
     async def _main(self):
@@ -313,6 +392,8 @@ class Plugin:
                          "combo": list(self.settings["combo"]), "detailed_log": self.settings["detailed_log"]},
             "capture": dict(self.capture, left=max(0, round(self.capture_until - time.monotonic()))
                             if self.capture["state"] == "waiting" else 0),
+            "model": self._model_status(),
+            "pending": self.restart_pending,
             "channel": "release" if RELEASE else "dev",
             "error": self.error,
             "last": self.last,
@@ -333,7 +414,9 @@ class Plugin:
 
     async def set_setting(self, name, value):
         if name == "lang" and value in LANGS:
-            pass
+            if value != "en" and self._model_status()["english_only"]:
+                return ("The chosen speech model understands only English. Choose a multilingual model, "
+                        "or the bundled one, first.")
         elif name in BOOL_SETTINGS and isinstance(value, bool):
             pass
         elif name == "combo":
@@ -350,9 +433,34 @@ class Plugin:
             self._save()
             if name == "detailed_log":  # only changes what is written to the log file
                 return "ok"
-            if self.settings["enabled"]:  # restart the engine with the new setting
-                await self._stop()
-                await self._start()
+            await self._apply()
+        return "ok"
+
+    async def list_models(self):
+        """Custom speech models the panel can offer, and files that can't be used (with why)."""
+        return await asyncio.to_thread(find_custom_models)
+
+    async def set_model(self, choice):
+        """'bundled', or the path of a model listed by list_models."""
+        if choice == "bundled":
+            model, path = "bundled", ""
+        else:
+            if not (isinstance(choice, str) and os.path.isabs(choice) and "\0" not in choice
+                    and len(choice) <= 4096 and in_model_folder(choice)):
+                return "Choose a model from the list."
+            d = await asyncio.to_thread(describe_model, choice)
+            if d["error"]:
+                return f"{d['file']} can't be used: {d['error']}."
+            if d["english_only"] and self.settings["lang"] != "en":
+                return (f"{d['file']} understands only English. Set the language to English first, "
+                        "or choose a multilingual model.")
+            model, path = "custom", choice
+        async with self.lock:
+            self.settings["model"], self.settings["custom_model"] = model, path
+            self._save()
+            self.model_cache = (None, None)
+            self._log(f"speech model: {'bundled' if model == 'bundled' else os.path.basename(path)}")
+            await self._apply()
         return "ok"
 
     async def capture_buttons(self):
@@ -451,15 +559,70 @@ class Plugin:
     def _running(self):
         return self.proc is not None and self.proc.returncode is None
 
+    def _model_status(self):
+        """The chosen speech model for the panel. Re-reads a custom model only when it changed."""
+        if self.settings["model"] != "custom":
+            return bundled_model_status()
+        path = self.settings["custom_model"]
+        try:
+            st = os.stat(path)
+            key = (path, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        except OSError:
+            key = (path, None)
+        if self.model_cache[0] != key:
+            self.model_cache = (key, describe_model(path))
+        return self.model_cache[1]
+
+    async def _apply(self):
+        """Restart the engine with the saved settings, but never in the middle of a dictation:
+        while it records, transcribes or types, the restart waits for its next "ready"."""
+        if not self.settings["enabled"]:
+            return
+        if self._running() and self.phase in BUSY:
+            if not self.restart_pending:
+                self._log("settings saved; they apply when the current dictation is done")
+            self.restart_pending = True
+            return
+        await self._stop()
+        await self._start()
+
+    async def _restart_when_idle(self):
+        async with self.lock:
+            if self.unloading or not self.settings["enabled"] or not self._running():
+                return
+            if self.phase in BUSY:  # a new dictation started meanwhile: wait for the next "ready"
+                self.restart_pending = True
+                return
+            await self._stop()
+            await self._start()
+
     async def _start(self):
         if self._running():
             return
-        model = find_model()
-        if model is None:
-            self.phase, self.error = "error", "Speech model not found (expected ggml-base.bin; see self-test)"
-            self._log(self.error)
-            return
-        args = [SYSTEM_PYTHON, "-I", ENGINE, "--whisper", WHISPER, "--model", model, "--vad-model", VAD_MODEL,
+        if self.settings["model"] == "custom":
+            # Never falls back to the bundled model by itself: the user decides.
+            path = self.settings["custom_model"]
+            m = await asyncio.to_thread(describe_model, path)
+            self.model_cache = (None, None)
+            problem = ""
+            if m["error"]:
+                problem = f"Custom speech model {m['file']}: {m['error']}. Choose another model, or use the bundled one."
+            elif m["english_only"] and self.settings["lang"] != "en":
+                problem = (f"The custom speech model {m['file']} understands only English. Set the language to "
+                           "English, or use the bundled model.")
+            if problem:
+                self.phase, self.error = "error", problem
+                self._log(f"could not start: {problem}")
+                return
+            model_args, model_name = ["--custom-model", path], f"custom {m['file']}"
+        else:
+            model = find_model()
+            if model is None:
+                self.phase, self.error = "error", "Speech model not found (expected ggml-base.bin; see self-test)"
+                self._log(self.error)
+                return
+            model_args, model_name = ["--model", model], "bundled"
+        args = [SYSTEM_PYTHON, "-I", ENGINE, "--whisper", WHISPER, *model_args, "--vad-model", VAD_MODEL,
                 "--lang", self.settings["lang"], "--expect-app", EXPECT_APP, "--seconds", "0",
                 "--state-dir", os.path.dirname(MUTE_MARKER), "--combo", "+".join(self.settings["combo"])]
         if self.settings["send"]:
@@ -471,7 +634,8 @@ class Plugin:
         if self.settings["indicator"]:
             args.append("--indicator")
         self.phase, self.error = "starting", ""
-        self._log(f"starting engine: {'+'.join(self.settings['combo'])}, language {self.settings['lang']}, "
+        self._log(f"starting engine: {'+'.join(self.settings['combo'])}, speech model {model_name}, "
+                  f"language {self.settings['lang']}, "
                   f"{'leave unsent' if not self.settings['send'] else 'send automatically, then close chat' if self.settings['close_chat'] else 'send automatically'}, "
                   f"mute while talking {'on' if self.settings['mute'] else 'off'}, "
                   f"recording symbol {'on' if self.settings['indicator'] else 'off'}")
@@ -488,6 +652,7 @@ class Plugin:
         self.reader = asyncio.get_event_loop().create_task(self._read(self.proc))
 
     async def _stop(self):
+        self.restart_pending = False  # whatever starts next reads the saved settings
         proc = self.proc
         if proc is None:
             self.phase = "off"
@@ -510,6 +675,7 @@ class Plugin:
 
     def _stop_now(self):
         """Stop choosing buttons and the engine without the event loop (see _unload)."""
+        self.restart_pending = False
         if self.capture_proc is not None and self.capture_proc.returncode is None:
             end_group_now(self.capture_proc.pid, 0.0)
         proc = self.proc
@@ -574,6 +740,9 @@ class Plugin:
         kind = ev.get("event")
         if kind == "ready":
             self.phase = "listening"
+            if self.restart_pending and not self.unloading:
+                self.restart_pending = False
+                self.restart_task = asyncio.get_event_loop().create_task(self._restart_when_idle())
         elif kind == "recording":
             self.phase = "recording"
         elif kind == "transcribing":
@@ -606,9 +775,15 @@ class Plugin:
             "whisper-cli matches its pinned SHA-256" if ok else f"missing or changed: {WHISPER}")
         model = find_model()
         ok = model is not None and sha256(model) == PINNED_SHA256["ggml-base.bin"]
-        add("Speech model", ok, f"{model} matches its pinned SHA-256" if ok
+        add("Bundled speech model", ok, f"{model} matches its pinned SHA-256" if ok
             else ("not found (it should be in the plugin's models folder; reinstall the plugin)" if model is None
                   else f"{model} does not match its pinned SHA-256"))
+        if self.settings["model"] == "custom":
+            m = describe_model(self.settings["custom_model"])
+            english_conflict = m["english_only"] and self.settings["lang"] != "en"
+            add("Custom speech model (in use)", not m["error"] and not english_conflict,
+                f"{m['path']}: " + (m["error"] or ("understands only English, but the language is not English"
+                                                   if english_conflict else f"{m['label']}; not checksum-pinned")))
         ok = os.path.isfile(VAD_MODEL) and sha256(VAD_MODEL) == PINNED_SHA256["ggml-silero-v6.2.0.bin"]
         add("Voice detection model", ok, "ggml-silero-v6.2.0.bin matches its pinned SHA-256" if ok
             else f"missing or changed: {VAD_MODEL}")

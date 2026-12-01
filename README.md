@@ -7,6 +7,7 @@ Hold a button combo on your Steam Deck, speak, release: your words are typed int
 - **No root.** `plugin.json` has `"flags": []`, so Decky runs the plugin as your normal user. It never uses sudo and never changes device permissions.
 - **Offline speech recognition** with whisper.cpp. Your voice never leaves the Deck. Each recording is kept only in memory and deleted right after it is turned into text, and the log never contains what you said.
 - **No downloads, no self-updater, no telemetry.** Everything, including the speech models, is inside the ZIP (about 140 MB). The plugin never uses the internet.
+- **Optional: your own speech model.** Bigger or smaller whisper.cpp models work too, if you put the file on your Deck yourself. See [Use your own speech model](#use-your-own-speech-model-optional).
 - English and Español. Small and readable on purpose.
 
 Made for World of Warcraft's chat. It is tested with WoW retail and WoW Forever on a Steam Deck OLED.
@@ -66,9 +67,41 @@ The channel word only counts as the first word, so a normal sentence that starts
 
 Text is typed only while a game is in front, never into Steam's own menus or the Quick Access Menu.
 
+## Use your own speech model (optional)
+
+The plugin comes with the Whisper **base** model, and that stays the default. If you want, you can choose another **whisper.cpp speech model** instead: for example **small**, which usually recognises more words correctly, or **tiny**, which is faster. The plugin never downloads anything: you put the file on the Deck yourself.
+
+**Supported files:** whisper.cpp model files in its ggml format, named like `ggml-small.bin`, `ggml-small.en.bin` or `ggml-small-q5_1.bin`. You can get them from the whisper.cpp project's model page on Hugging Face (`huggingface.co/ggerganov/whisper.cpp`). Other AI model files (GGUF files, language models, the voice detection model) don't work here. The plugin checks what is inside the file, not its name.
+
+1. In Desktop Mode, download a model file. Leave it in **Downloads**, or move it to `~/homebrew/data/RootlessDictation/models/` (this folder appears after you open the plugin once).
+2. In Gaming Mode, open **Rootless Dictation**. Under **Speech model**, choose **Look for model files again**.
+3. Open the **Speech model** list and choose your file. The text under the list shows the model in use, for example "small, f16, 465 MB, multilingual".
+4. To go back, choose **Use the bundled model** (or "Bundled: Whisper base" in the list).
+
+Good to know:
+
+- **Bigger models need more memory and are slower.** Rough file sizes: tiny 75 MB, base 142 MB, small 466 MB, medium 1.5 GB, large 2.9 GB. Quantized versions (q5_1, q8_0 and so on) are smaller and faster. Medium and large can take much longer to turn speech into text, and they share the Deck's memory with the game.
+- **Models with `.en` in the name understand only English.** Set **Language** to English first. The plugin won't use an English-only model with Español or Auto.
+- **Your file is only read.** The plugin never copies, changes or deletes it. It can't check your file against a known checksum, as it does for the bundled files, so only use model files from sources you trust.
+- A change never interrupts a message: if you change the model while the plugin is recording or working, the new model is used right after that message.
+- The voice detection model (Silero VAD) stays the bundled one, whatever speech model you choose.
+
+**If something goes wrong** (the message shows under the Speech model list, in the Status line, or in the Self-test):
+
+| Message | What to do |
+| --- | --- |
+| not a whisper.cpp speech model | The file is another kind of file (for example a GGUF file or a web page saved as `.bin`). Download a whisper.cpp model. |
+| the file is incomplete | The download didn't finish. Download it again. |
+| cannot be read by this user | The file belongs to another user. Download it again as yourself in Desktop Mode. |
+| file not found | The file was moved or deleted. Choose another model, or **Use the bundled model**. The plugin never switches back by itself. |
+| whisper.cpp could not load the custom speech model | The file is damaged or made for a newer whisper.cpp. Try another file. |
+| probably for lack of memory, or timed out | The model is too big for the Deck while the game runs. Choose a smaller or quantized model. |
+
+A file doesn't show up in the list? It has to be directly in one of the two folders (not in a subfolder), and its name has to end in `.bin`.
+
 ## Status
 
-Version 0.4.4. It is tested only with World of Warcraft (retail and WoW Forever) on one Steam Deck OLED. Other games may work if Enter opens their chat and Ctrl+V pastes into it, but they are untested.
+Version 0.5.0. It is tested only with World of Warcraft (retail and WoW Forever) on one Steam Deck OLED. Other games may work if Enter opens their chat and Ctrl+V pastes into it, but they are untested. Custom speech models (new in 0.5.0) are tested on the same Deck with `ggml-small.bin` (slower than the bundled model, but more accurate) and `ggml-base.en.bin`.
 
 ## Building
 
@@ -89,7 +122,10 @@ mkdir -p stt/models
 curl -L -o stt/models/ggml-base.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
 echo "60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe  stt/models/ggml-base.bin" | sha256sum -c
 
-# 3. The ZIP for Decky's "Install Plugin from ZIP File" (--release: the public build;
+# 3. Tests (standard library only; real models in stt/models are used if present)
+python3 -I -m unittest discover -s tests -v
+
+# 4. The ZIP for Decky's "Install Plugin from ZIP File" (--release: the public build;
 #    without it you get a test build with a "Detailed log" switch that logs what you say)
 python3 -I build_zip.py --release
 ```

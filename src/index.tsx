@@ -23,6 +23,22 @@ type Last = {
   seconds: number | null;
 } | null;
 
+type ModelInfo = {
+  choice: "bundled" | "custom";
+  path: string;
+  file: string;
+  label: string;
+  error: string;
+  english_only: boolean;
+  big: boolean;
+};
+
+type ModelList = {
+  folders: string[];
+  models: (ModelInfo & { folder: string })[];
+  other: (ModelInfo & { folder: string })[];
+};
+
 type Status = {
   phase: string;
   enabled: boolean;
@@ -36,6 +52,8 @@ type Status = {
     detailed_log: boolean;
   };
   capture: { state: string; message: string; held: string[]; ready: boolean; why: string; left: number };
+  model: ModelInfo;
+  pending: boolean;
   channel: string;
   error: string;
   last: Last;
@@ -49,6 +67,8 @@ const setEnabled = callable<[enabled: boolean], string>("set_enabled");
 const setSetting = callable<[name: string, value: string | boolean | string[]], string>("set_setting");
 const selfTest = callable<[], Check[]>("self_test");
 const captureButtons = callable<[], string>("capture_buttons");
+const listModels = callable<[], ModelList>("list_models");
+const setModel = callable<[choice: string], string>("set_model");
 
 const DEFAULT_COMBO = ["R1", "R2"];
 const PHASE: Record<string, string> = {
@@ -86,6 +106,34 @@ function channelWords(lang: string): string {
 
 const small = { fontSize: "12px", lineHeight: "1.3", wordBreak: "break-word" as const };
 
+function modelOptions(cur: ModelInfo, list: ModelList | null) {
+  const found = list?.models ?? [];
+  const opts = [{ data: "bundled", label: "Bundled: Whisper base" }];
+  for (const m of found) {
+    const twice = found.filter((o) => o.file === m.file).length > 1;
+    opts.push({ data: m.path, label: twice ? `${m.file} (${m.folder.split("/").pop()})` : m.file });
+  }
+  if (cur.choice === "custom" && !opts.some((o) => o.data === cur.path)) {
+    opts.push({ data: cur.path, label: `${cur.file}${cur.error ? " (can't be used)" : ""}` });
+  }
+  return opts;
+}
+
+function modelText(m: ModelInfo): string {
+  if (m.choice === "bundled") return `In use: the bundled model (${m.label}).`;
+  if (m.error) return `✖ ${m.file}: ${m.error}. Choose another model, or use the bundled one.`;
+  return `In use: ${m.file} (${m.label}). Its checksum can't be verified: only use model files from ` +
+    "sources you trust." + (m.big ? " Big model: it needs more memory and turns speech into text more slowly." : "");
+}
+
+function modelHelp(list: ModelList | null): string {
+  const folder = list?.folders[0] ?? "the plugin's models folder";
+  return "Accepts whisper.cpp speech models (ggml .bin files, like ggml-small.bin from the whisper.cpp " +
+    `project), not other AI model files. Put the file in Downloads or in ${folder}, then choose ` +
+    "“Look for model files again”. Bigger models need more memory and are slower. Models with .en in " +
+    "the name understand only English.";
+}
+
 function heldLabel(c: Status["capture"]): string {
   return c.held.length ? `Holding: ${c.held.join(" + ")}` : "Now hold the new buttons";
 }
@@ -112,6 +160,7 @@ function Content() {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [checks, setChecks] = useState<Check[] | null>(null);
+  const [models, setModels] = useState<ModelList | null>(null);
   const fast = useRef(false); // poll faster while choosing buttons, to show them live
 
   useEffect(() => {
@@ -129,6 +178,9 @@ function Content() {
           if (alive) id = setTimeout(tick, fast.current ? 200 : 1000);
         });
     tick();
+    listModels()
+      .then((r) => alive && setModels(r))
+      .catch((e) => alive && setNote(String(e)));
     return () => {
       alive = false;
       if (id !== undefined) clearTimeout(id);
@@ -145,6 +197,14 @@ function Content() {
       setNote(String(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const refreshModels = async () => {
+    try {
+      setModels(await listModels());
+    } catch (e) {
+      setNote(String(e));
     }
   };
 
@@ -174,11 +234,12 @@ function Content() {
   const isDefaultCombo = combo === DEFAULT_COMBO.join("+");
   const choosing = s.capture.state === "waiting";
   const status =
-    s.phase === "error" && s.error
+    (s.phase === "error" && s.error
       ? `Stopped: ${s.error}`
       : s.phase === "listening"
         ? readyText(s, combo)
-        : PHASE[s.phase] ?? s.phase;
+        : PHASE[s.phase] ?? s.phase) +
+    (s.pending ? " (new settings apply when this dictation is done)" : "");
 
   return (
     <>
@@ -211,7 +272,12 @@ function Content() {
           <DropdownItem
             label="Language"
             menuLabel="Language"
-            description={<span style={small}>{channelWords(s.settings.lang)}</span>}
+            description={
+              <span style={small}>
+                {(s.model.english_only ? "This speech model understands only English. " : "") +
+                  channelWords(s.settings.lang)}
+              </span>
+            }
             rgOptions={LANGS}
             selectedOption={s.settings.lang}
             disabled={busy}
@@ -272,6 +338,42 @@ function Content() {
             onChange={(v) => act(setSetting("indicator", v))}
           />
         </PanelSectionRow>
+      </PanelSection>
+
+      <PanelSection title="Speech model">
+        <PanelSectionRow>
+          <DropdownItem
+            label="Speech model"
+            menuLabel="Speech model"
+            description={<span style={small}>{modelText(s.model)}</span>}
+            rgOptions={modelOptions(s.model, models)}
+            selectedOption={s.model.choice === "bundled" ? "bundled" : s.model.path}
+            disabled={busy || choosing}
+            onChange={(o) => act(setModel(String(o.data))).then(refreshModels)}
+          />
+        </PanelSectionRow>
+        {s.model.choice === "custom" ? (
+          <PanelSectionRow>
+            <ButtonItem layout="below" disabled={busy || choosing} onClick={() => act(setModel("bundled"))}>
+              Use the bundled model
+            </ButtonItem>
+          </PanelSectionRow>
+        ) : null}
+        <PanelSectionRow>
+          <ButtonItem layout="below" disabled={busy} onClick={refreshModels}>
+            Look for model files again
+          </ButtonItem>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <Field label="Your own model (optional)" focusable highlightOnFocus
+            description={<span style={small}>{modelHelp(models)}</span>} />
+        </PanelSectionRow>
+        {(models?.other ?? []).map((m, i) => (
+          <PanelSectionRow key={`o${i}`}>
+            <Field label={`✖ ${m.file}`} focusable highlightOnFocus
+              description={<span style={small}>{m.error}</span>} />
+          </PanelSectionRow>
+        ))}
       </PanelSection>
 
       <PanelSection title="Push-to-talk buttons">
