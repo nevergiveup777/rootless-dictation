@@ -14,6 +14,12 @@ Made for World of Warcraft's chat. It is tested with WoW retail and WoW Forever 
 
 Independent project, MIT licensed. Not affiliated with or endorsed by Decktation, Valve, Blizzard or the Decky Loader team. See [`THIRD_PARTY_NOTICES.md`](defaults/THIRD_PARTY_NOTICES.md).
 
+## Screenshots
+
+| The panel | Self-test | In the game |
+| --- | --- | --- |
+| ![The Rootless Dictation panel in the Quick Access Menu, with Listen for R1+R2 switched on](assets/screenshots/panel.jpg) | ![The Self-test: runs without root, speech engine and speech model checks are green](assets/screenshots/self-test.jpg) | ![World of Warcraft: "hello there" was spoken and typed into the chat](assets/screenshots/wow-chat.jpg) |
+
 ## Install
 
 You need a Steam Deck with [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader). Rootless Dictation is not in the Decky store, so you install it yourself:
