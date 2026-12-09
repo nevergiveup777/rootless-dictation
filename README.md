@@ -107,7 +107,7 @@ A file doesn't show up in the list? It has to be directly in one of the two fold
 
 ## Status
 
-Version 0.6.0. It is tested only with World of Warcraft (retail and WoW Forever) on one Steam Deck OLED. Other games may work if Enter opens their chat and Ctrl+V pastes into it, but they are untested. Custom speech models (new in 0.5.0) are tested on the same Deck with `ggml-small.bin` (slower than the bundled model, but more accurate) and `ggml-base.en.bin`.
+Version 0.6.1. It is tested only with World of Warcraft (retail and WoW Forever) on one Steam Deck OLED. Other games may work if Enter opens their chat and Ctrl+V pastes into it, but they are untested. Custom speech models (new in 0.5.0) are tested on the same Deck with `ggml-small.bin` (slower than the bundled model, but more accurate) and `ggml-base.en.bin`.
 
 ## Building
 

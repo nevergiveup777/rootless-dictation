@@ -1,6 +1,6 @@
 {
   "name": "rootless-dictation",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Push-to-talk dictation into game chat for Steam Deck, running without root.",
   "type": "module",
   "scripts": {
@@ -16,6 +16,7 @@
     "rootless"
   ],
   "author": "nevergiveup777",
+  "repository": "https://github.com/nevergiveup777/rootless-dictation",
   "license": "MIT",
   "devDependencies": {
     "@decky/rollup": "^1.0.2",
